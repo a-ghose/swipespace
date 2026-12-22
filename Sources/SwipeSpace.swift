@@ -163,6 +163,7 @@ struct ReviewView: View {
                 VStack(spacing: 16) {
                     ProgressView().controlSize(.large)
                     Text("Finding large files…").font(.title3)
+                    Button("Cancel scan", action: cancelScan)
                 }
                 .frame(maxHeight: .infinity)
             } else if let file = current {
@@ -411,7 +412,7 @@ struct ReviewView: View {
             error = "Choose a personal folder such as Downloads, Desktop, or Documents."
             return
         }
-        scanTask?.cancel()
+        cancelScan()
         let id = UUID()
         scanID = id
         folder = root
@@ -429,6 +430,15 @@ struct ReviewView: View {
             scanning = false
             scanTask = nil
         }
+    }
+
+    private func cancelScan() {
+        guard let scanTask else { return }
+        scanTask.cancel()
+        scanID = UUID()
+        self.scanTask = nil
+        scanning = false
+        folder = nil
     }
 
     private func keep(_ file: LargeFile) {
