@@ -51,11 +51,16 @@ enum FileReview {
         for candidate in candidates {
             if Task.isCancelled { break }
             guard let folder = reviewableFolder(candidate), visited.insert(folder.path).inserted else { continue }
-            let files = scan(folder)
-            if files.skipped > 0 { result.skippedFolders += 1 }
-            guard !files.files.isEmpty else { continue }
-            result.folders.append(FolderSuggestion(folder: folder, count: files.files.count,
-                                                    bytes: files.files.reduce(0) { $0 + $1.size }))
+            var count = 0
+            var bytes: Int64 = 0
+            let skipped = visitLargeFiles(in: folder) { _, size, _ in
+                count += 1
+                bytes += size
+            }
+            if Task.isCancelled { break }
+            if skipped > 0 { result.skippedFolders += 1 }
+            guard count > 0 else { continue }
+            result.folders.append(FolderSuggestion(folder: folder, count: count, bytes: bytes))
         }
         result.folders.sort {
             $0.bytes == $1.bytes ? $0.folder.path < $1.folder.path : $0.bytes > $1.bytes
@@ -64,34 +69,42 @@ enum FileReview {
     }
 
     static func scan(_ folder: URL) -> ScanResult {
-        let manager = FileManager.default
+        var result = ScanResult()
+        let skipped = visitLargeFiles(in: folder) { url, size, modified in
+            result.files.append(LargeFile(url: url, size: size, modified: modified, inode: inode(url)))
+        }
+        result.skipped = skipped
+        result.files.sort {
+            $0.size == $1.size ? $0.url.path < $1.url.path : $0.size > $1.size
+        }
+        return result
+    }
+
+    private static func visitLargeFiles(
+        in folder: URL, visit: (URL, Int64, Date?) -> Void
+    ) -> Int {
         let keys: Set<URLResourceKey> = [
             .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey
         ]
-        var result = ScanResult()
-        let paths = manager.enumerator(
+        var skipped = 0
+        let paths = FileManager.default.enumerator(
             at: folder, includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles, .skipsPackageDescendants],
-            errorHandler: { _, _ in result.skipped += 1; return true }
+            errorHandler: { _, _ in skipped += 1; return true }
         )
-        guard let paths else { return ScanResult(skipped: 1) }
+        guard let paths else { return 1 }
         for case let url as URL in paths {
             if Task.isCancelled { break }
             do {
                 let values = try url.resourceValues(forKeys: keys)
                 guard values.isRegularFile == true, values.isSymbolicLink != true,
                       let size = values.fileSize, Int64(size) >= minimum else { continue }
-                result.files.append(LargeFile(url: url, size: Int64(size),
-                                              modified: values.contentModificationDate,
-                                              inode: inode(url)))
+                visit(url, Int64(size), values.contentModificationDate)
             } catch {
-                result.skipped += 1
+                skipped += 1
             }
         }
-        result.files.sort {
-            $0.size == $1.size ? $0.url.path < $1.url.path : $0.size > $1.size
-        }
-        return result
+        return skipped
     }
 
     static func inode(_ url: URL) -> UInt64? {
