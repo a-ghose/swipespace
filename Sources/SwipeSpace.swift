@@ -15,11 +15,52 @@ struct ScanResult: Sendable {
     var skipped = 0
 }
 
+struct FolderSuggestion: Identifiable, Sendable {
+    let folder: URL
+    let count: Int
+    let bytes: Int64
+    var id: URL { folder }
+}
+
+struct FolderSuggestions: Sendable {
+    var folders = [FolderSuggestion]()
+    var skippedFolders = 0
+}
+
 enum FileReview {
     static let minimum: Int64 = 50_000_000
 
     static func displaySize(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    static func reviewableFolder(_ chosen: URL) -> URL? {
+        let root = chosen.resolvingSymlinksInPath().standardizedFileURL
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let protected = ["/System", "/Library", "/Applications", "/private", "/usr",
+                         "/bin", "/sbin", "/dev", "/Volumes", home + "/Library", home + "/.Trash"]
+        guard root.path != "/", root.path != home, root.path != "/Users",
+              !protected.contains(where: { root.path == $0 || root.path.hasPrefix($0 + "/") }),
+              !root.pathComponents.contains(where: { $0.hasPrefix(".") }) else { return nil }
+        return root
+    }
+
+    static func suggestedFolders(_ candidates: [URL], excluding excludedPaths: Set<String>) -> FolderSuggestions {
+        var result = FolderSuggestions()
+        var visited = excludedPaths
+        for candidate in candidates {
+            if Task.isCancelled { break }
+            guard let folder = reviewableFolder(candidate), visited.insert(folder.path).inserted else { continue }
+            let files = scan(folder)
+            if files.skipped > 0 { result.skippedFolders += 1 }
+            guard !files.files.isEmpty else { continue }
+            result.folders.append(FolderSuggestion(folder: folder, count: files.files.count,
+                                                    bytes: files.files.reduce(0) { $0 + $1.size }))
+        }
+        result.folders.sort {
+            $0.bytes == $1.bytes ? $0.folder.path < $1.folder.path : $0.bytes > $1.bytes
+        }
+        return result
     }
 
     static func scan(_ folder: URL) -> ScanResult {
@@ -105,6 +146,8 @@ struct ReviewView: View {
     @State private var error: String?
     @State private var undo: (file: LargeFile, destination: URL)?
     @State private var preview: LargeFile?
+    @State private var showingSuggestions = false
+    @State private var reviewedFolders = Set<String>()
 
     private let mint = Color(red: 0.47, green: 0.93, blue: 0.72)
     private let rose = Color(red: 1, green: 0.53, blue: 0.56)
@@ -146,6 +189,17 @@ struct ReviewView: View {
         .sheet(item: $preview) { file in
             VideoPreview(file: file)
         }
+        .sheet(isPresented: $showingSuggestions) {
+            SuggestedFoldersView(excludedPaths: foldersToSkip) { suggested in
+                showingSuggestions = false
+                scan(suggested)
+            }
+        }
+    }
+
+    private var foldersToSkip: Set<String> {
+        guard let folder else { return reviewedFolders }
+        return reviewedFolders.union([folder.path])
     }
 
     private var header: some View {
@@ -160,6 +214,13 @@ struct ReviewView: View {
                 Text("Large file review").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
+            Button {
+                showingSuggestions = true
+            } label: {
+                Label("Suggested folders", systemImage: "chart.bar")
+            }
+            .buttonStyle(.bordered).controlSize(.large)
+            .disabled(scanning)
             Button(action: chooseFolder) {
                 Label("Choose folder", systemImage: "folder")
             }
@@ -306,6 +367,9 @@ struct ReviewView: View {
                     chooseFolder(startingIn: FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first)
                 }
                 .tint(mint).buttonStyle(.borderedProminent).controlSize(.large)
+            } else {
+                Button("Find the next folder") { showingSuggestions = true }
+                    .tint(mint).buttonStyle(.borderedProminent).controlSize(.large)
             }
         }
         .frame(maxHeight: .infinity)
@@ -343,13 +407,7 @@ struct ReviewView: View {
     }
 
     private func scan(_ chosen: URL) {
-        let root = chosen.resolvingSymlinksInPath().standardizedFileURL
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let protected = ["/System", "/Library", "/Applications", "/private", "/usr",
-                         "/bin", "/sbin", "/dev", "/Volumes", home + "/Library", home + "/.Trash"]
-        guard root.path != "/", root.path != home, root.path != "/Users",
-              !protected.contains(where: { root.path == $0 || root.path.hasPrefix($0 + "/") }),
-              !root.pathComponents.contains(where: { $0.hasPrefix(".") }) else {
+        guard let root = FileReview.reviewableFolder(chosen) else {
             error = "Choose a personal folder such as Downloads, Desktop, or Documents."
             return
         }
@@ -375,7 +433,7 @@ struct ReviewView: View {
 
     private func keep(_ file: LargeFile) {
         guard current?.id == file.id else { return }
-        index += 1
+        advance()
     }
 
     private func trash(_ file: LargeFile) {
@@ -384,10 +442,15 @@ struct ReviewView: View {
             let destination = try FileReview.trash(file, in: folder)
             undo = destination.map { (file, $0) }
             trashedBytes += file.size
-            index += 1
+            advance()
         } catch {
             self.error = error.localizedDescription
         }
+    }
+
+    private func advance() {
+        index += 1
+        if index == files.count, let folder { reviewedFolders.insert(folder.path) }
     }
 
     private func restore() {
@@ -403,6 +466,7 @@ struct ReviewView: View {
             try FileManager.default.moveItem(at: undo.destination, to: original)
             trashedBytes -= undo.file.size
             self.undo = nil
+            reviewedFolders = reviewedFolders.filter { !original.path.hasPrefix($0 + "/") }
             if !scanning, let folder, original.path.hasPrefix(folder.path + "/") {
                 if let previous = files.firstIndex(where: { $0.id == original }) {
                     if previous < index {
@@ -416,6 +480,81 @@ struct ReviewView: View {
             }
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+}
+
+struct SuggestedFoldersView: View {
+    let excludedPaths: Set<String>
+    let onSelect: (URL) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var suggestions: FolderSuggestions?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Suggested folders").font(.title2.bold())
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+            Text("Ranks Downloads, Desktop, Documents, Movies, Pictures, and Music by the combined size of files at least 50 MB. Skips folders reviewed in this session.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let suggestions {
+                if suggestions.folders.isEmpty {
+                    ContentUnavailableView("No large files found", systemImage: "folder",
+                                           description: Text("Choose another folder to review its files."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List(suggestions.folders) { suggestion in
+                        HStack(spacing: 12) {
+                            Image(systemName: "folder.fill")
+                                .foregroundStyle(.mint)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(suggestion.folder.lastPathComponent).font(.headline)
+                                Text("\(suggestion.count) large \(suggestion.count == 1 ? "file" : "files")")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(FileReview.displaySize(suggestion.bytes)).monospacedDigit()
+                            Button("Review") { onSelect(suggestion.folder) }
+                                .accessibilityLabel("Review \(suggestion.folder.lastPathComponent)")
+                        }
+                        .padding(.vertical, 5)
+                    }
+                    .listStyle(.plain)
+                }
+                if suggestions.skippedFolders > 0 {
+                    Text("Some files couldn’t be read. Results may be incomplete.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                ProgressView("Checking folders…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            Text("Actual space recovered can vary. Files still go to Finder Trash first.")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(22)
+        .frame(width: 580, height: 420)
+        .task {
+            let directories: [FileManager.SearchPathDirectory] = [
+                .downloadsDirectory, .desktopDirectory, .documentDirectory,
+                .moviesDirectory, .picturesDirectory, .musicDirectory
+            ]
+            let candidates = directories.compactMap {
+                FileManager.default.urls(for: $0, in: .userDomainMask).first
+            }
+            let scan = Task.detached(priority: .userInitiated) {
+                FileReview.suggestedFolders(candidates, excluding: excludedPaths)
+            }
+            let results = await withTaskCancellationHandler {
+                await scan.value
+            } onCancel: {
+                scan.cancel()
+            }
+            if !Task.isCancelled { suggestions = results }
         }
     }
 }
